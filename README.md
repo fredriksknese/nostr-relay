@@ -2,8 +2,16 @@
 
 A [Nostr](https://github.com/nostr-protocol/nostr) relay backed by SQLite,
 written in **C# on .NET 11**. It uses ASP.NET Core for the HTTP/WebSocket
-transport, `Microsoft.Data.Sqlite` for storage, and the pure-managed
-`NBitcoin.Secp256k1` library for BIP-340 schnorr signature verification.
+transport and the pure-managed `NBitcoin.Secp256k1` library for BIP-340
+schnorr signature verification.
+
+Storage is handled by the [sqlite-net](https://github.com/praeclarum/sqlite-net)
+source (`SQLite.cs` + `SQLiteAsync.cs`), **vendored directly** into
+[`src/NostrRelay/Vendor/SQLiteNet`](src/NostrRelay/Vendor/SQLiteNet) rather than
+referenced as a NuGet package. It runs against the SQLite library the operating
+system already ships (`winsqlite3.dll` on Windows, the system `libsqlite3` on
+Linux/macOS), so there is **no SQLite NuGet dependency** — the only package
+reference is `NBitcoin.Secp256k1`.
 
 > Originally prototyped in TypeScript; this repository is the C# port.
 
@@ -55,6 +63,10 @@ transport, `Microsoft.Data.Sqlite` for storage, and the pure-managed
 ## Requirements
 
 - [.NET SDK 11](https://dotnet.microsoft.com/download) (see [`global.json`](global.json)).
+- A system SQLite library: `winsqlite3.dll` (bundled with Windows 10 1607+ and
+  Windows 11) or `libsqlite3` (typically present on Linux/macOS). The vendored
+  sqlite-net code P/Invokes this via a
+  [`DllImportResolver`](src/NostrRelay/NativeSqlite.cs).
 
 ## Quick start
 
@@ -104,13 +116,15 @@ src/NostrRelay/
   RelayHost.cs    ASP.NET Core host: NIP-11 endpoint + WebSocket serving loop
   Relay.cs        Connection registry, subscriptions, message routing
   Connection.cs   Per-connection state and serialized sends
-  Store.cs        SQLite schema and filter → SQL querying
+  Store.cs        Storage via sqlite-net (SQLiteAsyncConnection) + filter → SQL
+  NativeSqlite.cs DllImportResolver mapping "sqlite3" → the OS SQLite library
   NostrEvent.cs   Event model, validation, id serialization, verification
   Filter.cs       Filter parsing and in-memory matching (live subscriptions)
   Crypto.cs       SHA-256 and BIP-340 schnorr verification
   Auth.cs         NIP-42 challenge/response validation
   Nip11.cs        Relay information document
   Config.cs       Environment configuration
+  Vendor/SQLiteNet/  Vendored sqlite-net source (MIT), used for storage
 tests/NostrRelay.Tests/
   RelayTests.cs   End-to-end WebSocket tests
   RelayFixture.cs Test host + WebSocket client helpers
@@ -122,7 +136,17 @@ indexed single-letter tag lookups. A `deletions` table records deleted event
 ids and addresses so re-broadcasts are rejected (NIP-09). Replaceable and
 addressable events are collapsed to their newest version on insert.
 
+## Third-party code
+
+This repository vendors [sqlite-net](https://github.com/praeclarum/sqlite-net)
+by Krueger Systems, Inc., which is licensed under the MIT License. The original
+copyright and license header is retained at the top of each vendored file in
+[`src/NostrRelay/Vendor/SQLiteNet`](src/NostrRelay/Vendor/SQLiteNet). The MIT
+license applies to that code independently of the license below.
+
 ## License
 
-Proprietary — **All Rights Reserved**. See [LICENSE](LICENSE). No permission is
-granted to use, copy, modify, or distribute this software.
+The original code in this repository is proprietary — **All Rights Reserved**.
+See [LICENSE](LICENSE). No permission is granted to use, copy, modify, or
+distribute it. (This does not affect the separately-licensed vendored code noted
+above.)

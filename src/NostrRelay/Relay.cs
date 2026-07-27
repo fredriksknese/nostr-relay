@@ -196,7 +196,7 @@ public sealed class Relay
         {
             try
             {
-                _store.ApplyDeletion(e);
+                await _store.ApplyDeletionAsync(e);
             }
             catch (Exception ex)
             {
@@ -215,7 +215,7 @@ public sealed class Relay
 
         try
         {
-            (bool stored, string reason) = _store.Insert(e);
+            (bool stored, string reason) = await _store.InsertAsync(e);
             if (!stored)
             {
                 bool ok = reason.StartsWith("duplicate");
@@ -305,7 +305,7 @@ public sealed class Relay
         var collected = new List<NostrEvent>();
         foreach (Filter f in filters)
         {
-            foreach (NostrEvent e in _store.Query(f, _cfg.MaxLimit))
+            foreach (NostrEvent e in await _store.QueryAsync(f, _cfg.MaxLimit))
             {
                 if (!seen.Add(e.Id)) continue;
                 long? exp = e.Expiration;
@@ -352,7 +352,7 @@ public sealed class Relay
                 await conn.SendAsync(["CLOSED", subId, "invalid: malformed filter"]);
                 return;
             }
-            total += _store.Count(f, _cfg.MaxLimit);
+            total += await _store.CountAsync(f, _cfg.MaxLimit);
         }
         await conn.SendAsync(["COUNT", subId, new Dictionary<string, long> { ["count"] = total }]);
     }

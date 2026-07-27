@@ -7,29 +7,29 @@ namespace NostrRelay;
 /// <summary>Builds the ASP.NET Core host: NIP-11 HTTP endpoint plus the WebSocket relay.</summary>
 public static class RelayHost
 {
-    public static WebApplication Create(Config cfg)
+    public static async Task<WebApplication> CreateAsync(Config cfg)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://{cfg.Host}:{cfg.Port}");
         builder.Logging.AddSimpleConsole(o => o.SingleLine = true);
 
-        var store = new Store(cfg.DbPath);
+        Store store = await Store.CreateAsync(cfg.DbPath);
         var relay = new Relay(store, cfg);
 
         WebApplication app = builder.Build();
         app.UseWebSockets();
 
         // NIP-40: periodically purge expired events.
-        var cleanup = new Timer(_ =>
+        var cleanup = new Timer(async _ =>
         {
-            try { store.PurgeExpired(DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
+            try { await store.PurgeExpiredAsync(DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
             catch (Exception ex) { app.Logger.LogError(ex, "cleanup error"); }
         }, null, cfg.CleanupIntervalMs, cfg.CleanupIntervalMs);
 
         app.Lifetime.ApplicationStopping.Register(() =>
         {
             cleanup.Dispose();
-            store.Dispose();
+            store.CloseAsync().GetAwaiter().GetResult();
         });
 
         app.Run(async context =>

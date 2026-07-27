@@ -1,7 +1,7 @@
 using NostrRelay;
 
 Config cfg = Config.FromEnvironment();
-WebApplication app = RelayHost.Create(cfg);
+WebApplication app = await RelayHost.CreateAsync(cfg);
 
 app.Logger.LogInformation("{Name} listening on ws://{Host}:{Port}", cfg.Name, cfg.Host, cfg.Port);
 app.Logger.LogInformation(

@@ -28,7 +28,7 @@ public sealed class RelayFixture : IAsyncLifetime
             DbPath = _dbPath,
             RelayUrl = Url,
         };
-        _app = RelayHost.Create(cfg);
+        _app = await RelayHost.CreateAsync(cfg);
         await _app.StartAsync();
     }
 
