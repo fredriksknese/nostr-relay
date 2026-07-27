@@ -1,22 +1,23 @@
-# sqlite-nostr-relay
+# nostr-relay
 
 A [Nostr](https://github.com/nostr-protocol/nostr) relay backed by SQLite,
-written in TypeScript for Node.js. It has **no native dependencies** — it uses
-the built-in [`node:sqlite`](https://nodejs.org/api/sqlite.html) module for
-storage and runs `.ts` files directly via Node's built-in type stripping.
+written in **C# on .NET 11**. It uses ASP.NET Core for the HTTP/WebSocket
+transport, `Microsoft.Data.Sqlite` for storage, and the pure-managed
+`NBitcoin.Secp256k1` library for BIP-340 schnorr signature verification.
+
+> Originally prototyped in TypeScript; this repository is the C# port.
 
 ## Features
 
 - Full [NIP-01](https://github.com/nostr-protocol/nips/blob/master/01.md)
   relay message flow: `EVENT`, `REQ`, `CLOSE`, `EOSE`, `OK`, `NOTICE`,
   `CLOSED`, `AUTH`, `COUNT`.
-- Schnorr signature and event-id verification using
-  [`@noble/curves`](https://github.com/paulmillr/noble-curves) (audited, pure JS).
+- Schnorr signature and event-id verification (BIP-340).
 - Replaceable, addressable (parameterized replaceable) and ephemeral event
   semantics.
 - Generic single-letter tag indexing and queries.
 - Event deletion, expiration, proof-of-work enforcement, authentication,
-  counts, and full-text-ish content search.
+  counts, and content search.
 
 ## Supported NIPs
 
@@ -53,22 +54,18 @@ storage and runs `.ts` files directly via Node's built-in type stripping.
 
 ## Requirements
 
-- Node.js **>= 22.5** (developed and tested on Node 24). `node:sqlite` and
-  TypeScript type stripping are used, so no build step or native toolchain is
-  required.
+- [.NET SDK 11](https://dotnet.microsoft.com/download) (see [`global.json`](global.json)).
 
 ## Quick start
 
 ```bash
-npm install
-npm start
+dotnet run --project src/NostrRelay
 ```
 
 The relay listens on `ws://0.0.0.0:7777` by default. Point any Nostr client at
-it, or try it from the command line:
+it, or fetch the NIP-11 document:
 
 ```bash
-# Fetch the NIP-11 relay information document
 curl -H "Accept: application/nostr+json" http://localhost:7777/
 ```
 
@@ -91,22 +88,33 @@ Common ones:
 ## Testing
 
 ```bash
-npm test        # spawns the relay and drives it over a real WebSocket
-npm run typecheck
+dotnet test
 ```
 
-## Architecture
+The suite starts a real relay in-process and drives it over a genuine
+`ClientWebSocket`, covering the protocol flow, signature rejection, replaceable
+/ addressable / ephemeral handling, deletion, tag queries, `COUNT`, search and
+the NIP-42 auth challenge.
+
+## Project layout
 
 ```
-src/
-  index.ts    HTTP server (NIP-11 + health) and WebSocket upgrade
-  relay.ts    Connection state, subscriptions, message routing
-  db.ts       SQLite schema and filter → SQL querying
-  event.ts    Event model, validation, schnorr verification, kind rules
-  filter.ts   Filter parsing and in-memory matching (live subscriptions)
-  auth.ts     NIP-42 challenge/response validation
-  nip11.ts    Relay information document
-  config.ts   Environment configuration
+src/NostrRelay/
+  Program.cs      Entry point: reads config, starts the host
+  RelayHost.cs    ASP.NET Core host: NIP-11 endpoint + WebSocket serving loop
+  Relay.cs        Connection registry, subscriptions, message routing
+  Connection.cs   Per-connection state and serialized sends
+  Store.cs        SQLite schema and filter → SQL querying
+  NostrEvent.cs   Event model, validation, id serialization, verification
+  Filter.cs       Filter parsing and in-memory matching (live subscriptions)
+  Crypto.cs       SHA-256 and BIP-340 schnorr verification
+  Auth.cs         NIP-42 challenge/response validation
+  Nip11.cs        Relay information document
+  Config.cs       Environment configuration
+tests/NostrRelay.Tests/
+  RelayTests.cs   End-to-end WebSocket tests
+  RelayFixture.cs Test host + WebSocket client helpers
+  Signer.cs       Test key pair / event signer
 ```
 
 Events are stored in an `events` table with a companion `tags` table for
@@ -116,4 +124,5 @@ addressable events are collapsed to their newest version on insert.
 
 ## License
 
-[MIT](LICENSE)
+Proprietary — **All Rights Reserved**. See [LICENSE](LICENSE). No permission is
+granted to use, copy, modify, or distribute this software.

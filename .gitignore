@@ -1,8 +1,20 @@
-node_modules/
+# .NET build output
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+
+# SQLite databases
 *.db
 *.db-wal
 *.db-shm
-*.log
+
+# Environment / logs
 .env
-dist/
+*.log
+
+# IDE / OS
+.vs/
+.idea/
 .DS_Store
