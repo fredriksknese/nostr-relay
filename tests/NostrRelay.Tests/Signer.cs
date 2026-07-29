@@ -1,28 +1,25 @@
 using System.Security.Cryptography;
-using NBitcoin.Secp256k1;
 using NostrRelay;
+using NostrRelay.Secp256k1;
 
 namespace NostrRelay.Tests;
 
 /// <summary>A test-only key pair that can produce validly signed Nostr events.</summary>
 public sealed class Signer
 {
-    private readonly ECPrivKey _priv;
+    private readonly byte[] _secret;
     public string PublicKey { get; }
 
     public Signer()
     {
-        ECPrivKey? priv = null;
-        while (priv is null)
+        var pubkey = new byte[32];
+        do
         {
-            byte[] seed = RandomNumberGenerator.GetBytes(32);
-            ECPrivKey.TryCreate(seed, Context.Instance, out priv);
+            _secret = RandomNumberGenerator.GetBytes(32);
         }
-        _priv = priv;
+        while (!Schnorr.TryGetPublicKey(_secret, pubkey)); // reject the vanishingly rare out-of-range key
 
-        Span<byte> pub = stackalloc byte[32];
-        _priv.CreateXOnlyPubKey().WriteToSpan(pub);
-        PublicKey = Convert.ToHexStringLower(pub);
+        PublicKey = Convert.ToHexStringLower(pubkey);
     }
 
     public NostrEvent Make(int kind, string content = "", string[][]? tags = null, long? createdAt = null)
@@ -37,11 +34,11 @@ public sealed class Signer
         };
         e.Id = e.ComputeId();
 
-        byte[] msg = Convert.FromHexString(e.Id);
-        SecpSchnorrSignature sig = _priv.SignBIP340(msg);
-        Span<byte> sigBytes = stackalloc byte[64];
-        sig.WriteToSpan(sigBytes);
-        e.Sig = Convert.ToHexStringLower(sigBytes);
+        var sig = new byte[64];
+        if (!Schnorr.TrySign(Convert.FromHexString(e.Id), _secret, RandomNumberGenerator.GetBytes(32), sig))
+            throw new InvalidOperationException("failed to sign test event");
+
+        e.Sig = Convert.ToHexStringLower(sig);
         return e;
     }
 }

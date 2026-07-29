@@ -23,13 +23,18 @@ public static class Auth
             return (null, "invalid: auth challenge mismatch");
 
         string? relay = e.FirstTag("relay");
-        if (relay is null || !RelaysMatch(relay, relayUrl))
+        if (relay is null || !UrlsMatch(relay, relayUrl))
             return (null, "invalid: auth relay mismatch");
 
         return (e.Pubkey, null);
     }
 
-    private static bool RelaysMatch(string a, string b) => Normalise(a) == Normalise(b);
+    /// <summary>
+    /// Compare two relay URLs the way clients write them: the transport is interchangeable
+    /// (a relay reached over <c>https</c> is the same one as over <c>wss</c>) and a trailing
+    /// slash is not significant.
+    /// </summary>
+    public static bool UrlsMatch(string a, string b) => Normalise(a) == Normalise(b);
 
     private static string Normalise(string url)
     {

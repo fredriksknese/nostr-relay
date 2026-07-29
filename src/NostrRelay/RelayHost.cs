@@ -14,15 +14,23 @@ public static class RelayHost
         builder.Logging.AddSimpleConsole(o => o.SingleLine = true);
 
         Store store = await Store.CreateAsync(cfg.DbPath);
-        var relay = new Relay(store, cfg);
+        Management mgmt = await Management.CreateAsync(store, cfg);
+        var relay = new Relay(store, cfg, mgmt);
 
         WebApplication app = builder.Build();
         app.UseWebSockets();
 
-        // NIP-40: periodically purge expired events.
+        // Periodically purge expired events (NIP-40) and, when retention is
+        // configured, anything older than the retention window.
         var cleanup = new Timer(async _ =>
         {
-            try { await store.PurgeExpiredAsync(DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
+            try
+            {
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                await store.PurgeExpiredAsync(now);
+                if (cfg.MaxEventAgeSeconds > 0)
+                    await store.PurgeOlderThanAsync(now - cfg.MaxEventAgeSeconds);
+            }
             catch (Exception ex) { app.Logger.LogError(ex, "cleanup error"); }
         }, null, cfg.CleanupIntervalMs, cfg.CleanupIntervalMs);
 
@@ -34,10 +42,26 @@ public static class RelayHost
 
         app.Run(async context =>
         {
+            // NIP-86 blocklist. /health stays reachable so a load balancer is never fenced out.
+            if (context.Request.Path != "/health" &&
+                mgmt.IsIpBlocked(context.Connection.RemoteIpAddress?.ToString()))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+
             if (context.WebSockets.IsWebSocketRequest)
             {
                 using WebSocket ws = await context.WebSockets.AcceptWebSocketAsync();
                 await ServeSocketAsync(relay, ws, cfg, context.RequestAborted);
+                return;
+            }
+
+            // NIP-86 relay management API, which shares the relay's own URL and is told
+            // apart from a NIP-11 fetch by its method and content type.
+            if (Nip86.Matches(context.Request))
+            {
+                await Nip86.HandleAsync(context, mgmt);
                 return;
             }
 
@@ -47,9 +71,9 @@ public static class RelayHost
                 context.Response.ContentType = "application/nostr+json";
                 context.Response.Headers.AccessControlAllowOrigin = "*";
                 context.Response.Headers.AccessControlAllowHeaders = "*";
-                context.Response.Headers.AccessControlAllowMethods = "GET, OPTIONS";
+                context.Response.Headers.AccessControlAllowMethods = "GET, POST, OPTIONS";
                 await context.Response.WriteAsync(
-                    JsonSerializer.Serialize(Nip11.Build(cfg), NostrEvent.JsonOptions));
+                    JsonSerializer.Serialize(Nip11.Build(cfg, mgmt), NostrEvent.JsonOptions));
                 return;
             }
 
@@ -61,7 +85,7 @@ public static class RelayHost
 
             context.Response.ContentType = "text/plain";
             await context.Response.WriteAsync(
-                $"{cfg.Name}\n\n{cfg.Description}\n\nConnect a Nostr client to {cfg.RelayUrl}\n");
+                $"{mgmt.Name}\n\n{mgmt.Description}\n\nConnect a Nostr client to {cfg.RelayUrl}\n");
         });
 
         return app;

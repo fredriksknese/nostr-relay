@@ -4,6 +4,13 @@ using SQLite;
 namespace NostrRelay;
 
 /// <summary>
+/// One page of stored events. <paramref name="HasMore"/> reports whether the relay holds
+/// further events matching the filter beyond this page, which is what NIP-67 turns into
+/// the <c>"more"</c> / <c>"finish"</c> hint on <c>EOSE</c>.
+/// </summary>
+public sealed record Page(List<NostrEvent> Events, bool HasMore);
+
+/// <summary>
 /// SQLite persistence layer built on the vendored sqlite-net async API
 /// (<see cref="SQLiteAsyncConnection"/>). All access goes through the single
 /// pooled connection, which sqlite-net serializes internally.
@@ -72,7 +79,30 @@ public sealed class Store
             created_at  INTEGER NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS vanishes (
+            pubkey      TEXT PRIMARY KEY,
+            created_at  INTEGER NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS moderation (
+            list_name  TEXT NOT NULL,
+            item       TEXT NOT NULL,
+            reason     TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (list_name, item)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key    TEXT PRIMARY KEY,
+            value  TEXT NOT NULL
+        )
+        """,
     ];
+
+    /// <summary>Kinds whose payload is a private message addressed to a <c>p</c>-tagged pubkey.</summary>
+    private const string DirectMessageKinds = "4, 13, 1059";
 
     // ---- Writes ----
 
@@ -90,6 +120,11 @@ public sealed class Store
             if (WasDeleted(conn, e))
             {
                 result = (false, "blocked: event was deleted");
+                return;
+            }
+            if (WasVanished(conn, e))
+            {
+                result = (false, "blocked: this pubkey requested to vanish from this relay");
                 return;
             }
 
@@ -145,6 +180,50 @@ public sealed class Store
         });
     }
 
+    /// <summary>
+    /// Apply a NIP-62 request to vanish (kind 62): drop everything the author wrote before
+    /// the request, along with direct messages addressed to them, and record the request so
+    /// the same events cannot be re-broadcast. Returns the number deleted.
+    /// </summary>
+    public async Task<int> ApplyVanishAsync(NostrEvent e)
+    {
+        int removed = 0;
+        await _db.RunInTransactionAsync(conn =>
+        {
+            List<IdCreated> mine = conn.Query<IdCreated>(
+                "SELECT id, created_at FROM events WHERE pubkey = ? AND created_at < ?",
+                e.Pubkey, e.CreatedAt);
+            // NIP-62 also asks relays to drop private messages addressed to the pubkey,
+            // which were written by somebody else and so are not covered above.
+            List<IdCreated> addressed = conn.Query<IdCreated>(
+                $"""
+                SELECT id, created_at FROM events
+                WHERE kind IN ({DirectMessageKinds}) AND created_at < ?
+                  AND id IN (SELECT event_id FROM tags WHERE tag = 'p' AND value = ?)
+                """,
+                e.CreatedAt, e.Pubkey);
+
+            var victims = new HashSet<string>(mine.Select(v => v.Id));
+            victims.UnionWith(addressed.Select(v => v.Id));
+            foreach (string id in victims)
+            {
+                DeleteById(conn, id);
+                removed++;
+            }
+
+            conn.Execute(
+                """
+                INSERT INTO vanishes (pubkey, created_at) VALUES (?, ?)
+                ON CONFLICT(pubkey) DO UPDATE SET created_at = MAX(created_at, excluded.created_at)
+                """,
+                e.Pubkey, e.CreatedAt);
+        });
+        return removed;
+    }
+
+    /// <summary>Remove a single event and its tag rows (NIP-86 <c>banevent</c>).</summary>
+    public Task DeleteEventAsync(string id) => _db.RunInTransactionAsync(conn => DeleteById(conn, id));
+
     /// <summary>Remove expired events (NIP-40). Returns the number deleted.</summary>
     public async Task<int> PurgeExpiredAsync(long now)
     {
@@ -155,22 +234,84 @@ public sealed class Store
             "DELETE FROM events WHERE expiration IS NOT NULL AND expiration <= ?", now);
     }
 
+    /// <summary>Remove events created before <paramref name="cutoff"/>. Returns the number deleted.</summary>
+    public async Task<int> PurgeOlderThanAsync(long cutoff)
+    {
+        await _db.ExecuteAsync(
+            "DELETE FROM tags WHERE event_id IN (SELECT id FROM events WHERE created_at < ?)", cutoff);
+        return await _db.ExecuteAsync("DELETE FROM events WHERE created_at < ?", cutoff);
+    }
+
     // ---- Reads ----
 
     /// <summary>Query stored events for a single filter, newest first.</summary>
-    public async Task<List<NostrEvent>> QueryAsync(Filter filter, int hardLimit)
+    public async Task<Page> QueryAsync(Filter filter, int hardLimit)
     {
-        (string sql, List<object?> args) = BuildQuery(filter, hardLimit, countOnly: false);
+        int limit = EffectiveLimit(filter, hardLimit);
+        (string sql, List<object?> args) = BuildQuery(filter, limit, Shape.Events);
         List<EventRow> rows = await _db.QueryAsync<EventRow>(sql, args.ToArray());
-        return rows.Select(ToEvent).ToList();
+
+        // BuildQuery asks for one row more than the limit; its presence is the NIP-67 hint.
+        bool hasMore = rows.Count > limit;
+        if (hasMore) rows.RemoveRange(limit, rows.Count - limit);
+        return new Page(rows.Select(ToEvent).ToList(), hasMore);
     }
 
     /// <summary>COUNT matching events for a filter (NIP-45).</summary>
     public async Task<long> CountAsync(Filter filter, int hardLimit)
     {
-        (string sql, List<object?> args) = BuildQuery(filter, hardLimit, countOnly: true);
+        (string sql, List<object?> args) = BuildQuery(filter, hardLimit, Shape.Count);
         return await _db.ExecuteScalarAsync<long>(sql, args.ToArray());
     }
+
+    /// <summary>
+    /// The author of every event matching a filter, one row per event — the input to the
+    /// NIP-45 HyperLogLog registers. Deliberately unlimited: an HLL over a truncated set
+    /// would not be mergeable with another relay's.
+    /// </summary>
+    public async Task<List<string>> PubkeysAsync(Filter filter)
+    {
+        (string sql, List<object?> args) = BuildQuery(filter, 0, Shape.Pubkeys);
+        List<PubkeyRow> rows = await _db.QueryAsync<PubkeyRow>(sql, args.ToArray());
+        return rows.Select(r => r.Pubkey).ToList();
+    }
+
+    /// <summary>The number of events a filter may return, after clamping to the relay's cap.</summary>
+    public static int EffectiveLimit(Filter f, int hardLimit) => Math.Min(f.Limit ?? hardLimit, hardLimit);
+
+    // ---- NIP-86 moderation lists and mutable relay settings ----
+
+    /// <summary>Every entry of a named moderation list, with its recorded reason.</summary>
+    public async Task<List<(string Item, string Reason)>> ListEntriesAsync(string list)
+    {
+        List<ModerationRow> rows = await _db.QueryAsync<ModerationRow>(
+            "SELECT item, reason FROM moderation WHERE list_name = ? ORDER BY item", list);
+        return rows.Select(r => (r.Item, r.Reason)).ToList();
+    }
+
+    public Task AddListEntryAsync(string list, string item, string reason) => _db.ExecuteAsync(
+        """
+        INSERT INTO moderation (list_name, item, reason) VALUES (?, ?, ?)
+        ON CONFLICT(list_name, item) DO UPDATE SET reason = excluded.reason
+        """,
+        list, item, reason);
+
+    public Task RemoveListEntryAsync(string list, string item) =>
+        _db.ExecuteAsync("DELETE FROM moderation WHERE list_name = ? AND item = ?", list, item);
+
+    /// <summary>Relay settings that the NIP-86 API can change at runtime.</summary>
+    public async Task<Dictionary<string, string>> SettingsAsync()
+    {
+        List<SettingRow> rows = await _db.QueryAsync<SettingRow>("SELECT key, value FROM settings");
+        return rows.ToDictionary(r => r.Key, r => r.Value, StringComparer.Ordinal);
+    }
+
+    public Task SetSettingAsync(string key, string value) => _db.ExecuteAsync(
+        """
+        INSERT INTO settings (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        key, value);
 
     public Task CloseAsync() => _db.CloseAsync();
 
@@ -194,6 +335,29 @@ public sealed class Store
             if (rows.Count > 0 && e.CreatedAt <= rows[0].CreatedAt) return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// NIP-62: an event is refused once its author has asked to vanish, and so is a private
+    /// message addressed to somebody who has. A vanish request only covers what came before
+    /// it, so the request event itself (created_at equal to the record) still gets through.
+    /// </summary>
+    private static bool WasVanished(SQLiteConnection conn, NostrEvent e)
+    {
+        if (VanishedAfter(conn, e.Pubkey, e.CreatedAt)) return true;
+        if (!e.IsDirectMessage) return false;
+
+        foreach (string[] t in e.Tags)
+            if (t.Length >= 2 && t[0] == "p" && VanishedAfter(conn, t[1], e.CreatedAt))
+                return true;
+        return false;
+    }
+
+    private static bool VanishedAfter(SQLiteConnection conn, string pubkey, long createdAt)
+    {
+        List<CreatedRow> rows = conn.Query<CreatedRow>(
+            "SELECT created_at FROM vanishes WHERE pubkey = ?", pubkey);
+        return rows.Count > 0 && createdAt < rows[0].CreatedAt;
     }
 
     private static IdCreated? FindExisting(SQLiteConnection conn, NostrEvent e)
@@ -252,7 +416,10 @@ public sealed class Store
 
     // ---- Query builder (positional '?' placeholders for sqlite-net) ----
 
-    private static (string, List<object?>) BuildQuery(Filter f, int hardLimit, bool countOnly)
+    /// <summary>What a filter query should project: whole events, a count, or authors.</summary>
+    private enum Shape { Events, Count, Pubkeys }
+
+    private static (string, List<object?>) BuildQuery(Filter f, int limit, Shape shape)
     {
         var where = new List<string>();
         var args = new List<object?>();
@@ -270,17 +437,17 @@ public sealed class Store
 
         if (f.Ids is not null)
         {
-            if (f.Ids.Count == 0) return Impossible(countOnly);
+            if (f.Ids.Count == 0) return Impossible(shape);
             InClause("id", f.Ids);
         }
         if (f.Authors is not null)
         {
-            if (f.Authors.Count == 0) return Impossible(countOnly);
+            if (f.Authors.Count == 0) return Impossible(shape);
             InClause("pubkey", f.Authors);
         }
         if (f.Kinds is not null)
         {
-            if (f.Kinds.Count == 0) return Impossible(countOnly);
+            if (f.Kinds.Count == 0) return Impossible(shape);
             InClause("kind", f.Kinds.Cast<object?>());
         }
         if (f.Since is not null)
@@ -296,7 +463,7 @@ public sealed class Store
 
         foreach ((string name, List<string> values) in f.TagFilters)
         {
-            if (values.Count == 0) return Impossible(countOnly);
+            if (values.Count == 0) return Impossible(shape);
             var marks = new List<string>();
             args.Add(name);
             foreach (string v in values)
@@ -315,11 +482,13 @@ public sealed class Store
 
         string whereSql = where.Count > 0 ? "WHERE " + string.Join(" AND ", where) : "";
 
-        if (countOnly)
+        if (shape == Shape.Count)
             return ($"SELECT COUNT(*) FROM events {whereSql}", args);
+        if (shape == Shape.Pubkeys)
+            return ($"SELECT pubkey FROM events {whereSql}", args);
 
-        int limit = Math.Min(f.Limit ?? hardLimit, hardLimit);
-        args.Add(limit);
+        // One row beyond the limit, so the caller can tell whether more remain (NIP-67).
+        args.Add(limit + 1);
         string sql = $"""
             SELECT id, pubkey, created_at, kind, content, tags, sig
             FROM events {whereSql}
@@ -329,8 +498,13 @@ public sealed class Store
         return (sql, args);
     }
 
-    private static (string, List<object?>) Impossible(bool countOnly) =>
-        (countOnly ? "SELECT 0" : "SELECT id, pubkey, created_at, kind, content, tags, sig FROM events WHERE 0",
+    private static (string, List<object?>) Impossible(Shape shape) =>
+        (shape switch
+         {
+             Shape.Count => "SELECT 0",
+             Shape.Pubkeys => "SELECT pubkey FROM events WHERE 0",
+             _ => "SELECT id, pubkey, created_at, kind, content, tags, sig FROM events WHERE 0",
+         },
          new List<object?>());
 
     private static NostrEvent ToEvent(EventRow r) => new()
@@ -371,5 +545,17 @@ public sealed class Store
     private sealed class PubkeyRow
     {
         [Column("pubkey")] public string Pubkey { get; set; } = "";
+    }
+
+    private sealed class ModerationRow
+    {
+        [Column("item")] public string Item { get; set; } = "";
+        [Column("reason")] public string Reason { get; set; } = "";
+    }
+
+    private sealed class SettingRow
+    {
+        [Column("key")] public string Key { get; set; } = "";
+        [Column("value")] public string Value { get; set; } = "";
     }
 }

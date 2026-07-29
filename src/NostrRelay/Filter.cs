@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace NostrRelay;
 
-/// <summary>A Nostr REQ filter (NIP-01, NIP-12, NIP-45, NIP-50).</summary>
+/// <summary>A Nostr REQ filter (NIP-01, NIP-45, NIP-50).</summary>
 public sealed class Filter
 {
     public List<string>? Ids { get; set; }
@@ -15,6 +15,13 @@ public sealed class Filter
 
     /// <summary>Generic single-letter tag filters, keyed by the tag letter (without '#').</summary>
     public Dictionary<string, List<string>> TagFilters { get; } = new();
+
+    /// <summary>
+    /// The tag letter of the first <c>#x</c> attribute seen while parsing. NIP-45 derives the
+    /// HyperLogLog offset from it, so the order has to survive the unordered
+    /// <see cref="TagFilters"/> dictionary.
+    /// </summary>
+    public string? FirstTagFilter { get; private set; }
 
     private static bool IsHex64(string s)
     {
@@ -74,7 +81,9 @@ public sealed class Filter
                     if (prop.Name.Length == 2 && prop.Name[0] == '#')
                     {
                         if (!TryStringList(prop.Value, out List<string> vals)) return null;
-                        f.TagFilters[prop.Name[1].ToString()] = vals;
+                        string letter = prop.Name[1].ToString();
+                        f.FirstTagFilter ??= letter;
+                        f.TagFilters[letter] = vals;
                     }
                     break;
             }

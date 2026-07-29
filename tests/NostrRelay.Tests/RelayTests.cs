@@ -34,7 +34,7 @@ public sealed class RelayTests(RelayFixture fixture) : IClassFixture<RelayFixtur
     }
 
     [Fact]
-    public async Task ReplaceableKeepsLatest_Nip16()
+    public async Task ReplaceableKeepsLatest_Nip01()
     {
         var signer = new Signer();
         long t = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -47,7 +47,7 @@ public sealed class RelayTests(RelayFixture fixture) : IClassFixture<RelayFixtur
     }
 
     [Fact]
-    public async Task AddressableKeyedByDTag_Nip33()
+    public async Task AddressableKeyedByDTag_Nip01()
     {
         var signer = new Signer();
         long t = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -73,7 +73,7 @@ public sealed class RelayTests(RelayFixture fixture) : IClassFixture<RelayFixtur
     }
 
     [Fact]
-    public async Task GenericTagQuery_Nip12()
+    public async Task GenericTagQuery_Nip01()
     {
         var signer = new Signer();
         string topic = Guid.NewGuid().ToString("N")[..8];
@@ -116,7 +116,7 @@ public sealed class RelayTests(RelayFixture fixture) : IClassFixture<RelayFixtur
     }
 
     [Fact]
-    public async Task EphemeralDeliveredLiveButNotStored_Nip16()
+    public async Task EphemeralDeliveredLiveButNotStored_Nip01()
     {
         var signer = new Signer();
         var ev = signer.Make(20001, "ephemeral");
@@ -141,4 +141,69 @@ public sealed class RelayTests(RelayFixture fixture) : IClassFixture<RelayFixtur
         JsonElement m = await Client.WaitForAsync(ws, "AUTH");
         Assert.False(string.IsNullOrEmpty(m[1].GetString()));
     }
+
+    [Fact]
+    public async Task EoseSaysWhenTheStoredBatchIsComplete_Nip67()
+    {
+        var signer = new Signer();
+        string topic = Guid.NewGuid().ToString("N")[..8];
+        for (int i = 0; i < 3; i++)
+            await Client.PublishAsync(Url, signer.Make(1, $"n{i}", [["t", topic]]));
+
+        var filter = new Dictionary<string, object> { ["#t"] = new[] { topic } };
+
+        // Everything the relay holds fits in the response.
+        JsonElement eose = await EoseForAsync(filter);
+        Assert.Equal(["finish"], Hints(eose));
+
+        // A limit below the number stored leaves more behind.
+        filter["limit"] = 2;
+        eose = await EoseForAsync(filter);
+        Assert.Equal(["more"], Hints(eose));
+    }
+
+    [Fact]
+    public async Task CountCarriesMergeableHyperLogLog_Nip45()
+    {
+        string topic = Guid.NewGuid().ToString("N")[..8];
+        foreach (Signer s in new[] { new Signer(), new Signer(), new Signer() })
+            await Client.PublishAsync(Url, s.Make(1, "hll", [["t", topic]]));
+
+        using ClientWebSocket ws = await Client.ConnectAsync(Url);
+        await Client.SendAsync(ws, "COUNT", "c-hll",
+            new Dictionary<string, object> { ["#t"] = new[] { topic } });
+        JsonElement m = await Client.WaitForAsync(ws, "COUNT");
+
+        Assert.Equal(3, m[2].GetProperty("count").GetInt32());
+        // 256 registers, one byte each.
+        string hll = m[2].GetProperty("hll").GetString()!;
+        Assert.Equal(512, hll.Length);
+        Assert.NotEqual(new string('0', 512), hll);
+    }
+
+    [Fact]
+    public async Task CountWithoutATagFilterOmitsHyperLogLog_Nip45()
+    {
+        var signer = new Signer();
+        await Client.PublishAsync(Url, signer.Make(1, "no tags here"));
+
+        using ClientWebSocket ws = await Client.ConnectAsync(Url);
+        await Client.SendAsync(ws, "COUNT", "c-plain", new { authors = new[] { signer.PublicKey } });
+        JsonElement m = await Client.WaitForAsync(ws, "COUNT");
+
+        Assert.Equal(1, m[2].GetProperty("count").GetInt32());
+        Assert.False(m[2].TryGetProperty("hll", out _));
+    }
+
+    private async Task<JsonElement> EoseForAsync(object filter)
+    {
+        using ClientWebSocket ws = await Client.ConnectAsync(Url);
+        await Client.SendAsync(ws, "REQ", "sub-" + Guid.NewGuid().ToString("N")[..8], filter);
+        return await Client.WaitForAsync(ws, "EOSE");
+    }
+
+    private static string[] Hints(JsonElement eose) =>
+        eose.GetArrayLength() < 3
+            ? []
+            : eose[2].EnumerateArray().Select(h => h.GetString()!).ToArray();
 }

@@ -10,8 +10,4 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
-  <ItemGroup>
-    <PackageReference Include="NBitcoin.Secp256k1" Version="4.0.1" />
-  </ItemGroup>
-
 </Project>

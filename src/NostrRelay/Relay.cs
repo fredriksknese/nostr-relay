@@ -9,11 +9,13 @@ public sealed class Relay
     private readonly ConcurrentDictionary<string, Connection> _connections = new();
     private readonly Store _store;
     private readonly Config _cfg;
+    private readonly Management _mgmt;
 
-    public Relay(Store store, Config cfg)
+    public Relay(Store store, Config cfg, Management mgmt)
     {
         _store = store;
         _cfg = cfg;
+        _mgmt = mgmt;
     }
 
     private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -136,7 +138,7 @@ public sealed class Relay
             return;
         }
 
-        // NIP-22 created_at bounds.
+        // created_at bounds, advertised in the NIP-11 limitation block.
         if (_cfg.CreatedAtUpperDelta > 0 && e.CreatedAt > now + _cfg.CreatedAtUpperDelta)
         {
             await conn.SendAsync(["OK", e.Id, false, "invalid: event created_at is too far in the future"]);
@@ -151,6 +153,28 @@ public sealed class Relay
         if (!e.Verify())
         {
             await conn.SendAsync(["OK", e.Id, false, "invalid: id or signature is wrong"]);
+            return;
+        }
+
+        // NIP-86 moderation. These lists are held in memory, so checking them here is cheap.
+        if (_mgmt.IsPubkeyBanned(e.Pubkey))
+        {
+            await conn.SendAsync(["OK", e.Id, false, "blocked: this pubkey is banned from this relay"]);
+            return;
+        }
+        if (!_mgmt.IsPubkeyAllowed(e.Pubkey))
+        {
+            await conn.SendAsync(["OK", e.Id, false, "blocked: this relay only accepts events from allowed pubkeys"]);
+            return;
+        }
+        if (!_mgmt.IsKindAllowed(e.Kind))
+        {
+            await conn.SendAsync(["OK", e.Id, false, $"blocked: this relay does not accept kind {e.Kind}"]);
+            return;
+        }
+        if (_mgmt.IsEventBanned(e.Id))
+        {
+            await conn.SendAsync(["OK", e.Id, false, "blocked: this event is banned from this relay"]);
             return;
         }
 
@@ -205,7 +229,28 @@ public sealed class Relay
             }
         }
 
-        // NIP-16 ephemeral events are broadcast but never stored.
+        // NIP-62 request to vanish. Honoured only when the request names this relay, so a
+        // copy broadcast at some other relay does not wipe an account here by accident.
+        if (e.IsVanishRequest)
+        {
+            if (!AddressedToThisRelay(e))
+            {
+                await conn.SendAsync(["OK", e.Id, false,
+                    "invalid: request to vanish has no relay tag for this relay"]);
+                return;
+            }
+            try
+            {
+                await _store.ApplyVanishAsync(e);
+            }
+            catch (Exception ex)
+            {
+                await conn.SendAsync(["OK", e.Id, false, $"error: {ex.Message}"]);
+                return;
+            }
+        }
+
+        // Ephemeral events are broadcast but never stored (NIP-01).
         if (e.IsEphemeral)
         {
             await conn.SendAsync(["OK", e.Id, true, ""]);
@@ -231,6 +276,20 @@ public sealed class Relay
 
         await conn.SendAsync(["OK", e.Id, true, ""]);
         await BroadcastAsync(e);
+    }
+
+    /// <summary>
+    /// NIP-62: does a request to vanish name this relay? A <c>relay</c> tag of
+    /// <c>ALL_RELAYS</c> names every relay at once.
+    /// </summary>
+    private bool AddressedToThisRelay(NostrEvent e)
+    {
+        foreach (string[] t in e.Tags)
+        {
+            if (t.Length < 2 || t[0] != "relay") continue;
+            if (t[1] == "ALL_RELAYS" || Auth.UrlsMatch(t[1], _cfg.RelayUrl)) return true;
+        }
+        return false;
     }
 
     /// <summary>Fan out a newly accepted event to all matching live subscriptions.</summary>
@@ -303,9 +362,12 @@ public sealed class Relay
         long now = Now();
         var seen = new HashSet<string>();
         var collected = new List<NostrEvent>();
+        bool hasMore = false;
         foreach (Filter f in filters)
         {
-            foreach (NostrEvent e in await _store.QueryAsync(f, _cfg.MaxLimit))
+            Page page = await _store.QueryAsync(f, _cfg.MaxLimit);
+            hasMore |= page.HasMore;
+            foreach (NostrEvent e in page.Events)
             {
                 if (!seen.Add(e.Id)) continue;
                 long? exp = e.Expiration;
@@ -320,8 +382,9 @@ public sealed class Relay
         foreach (NostrEvent e in collected)
             await conn.SendAsync(["EVENT", subId, e]);
 
-        // NIP-15 end of stored events.
-        await conn.SendAsync(["EOSE", subId]);
+        // End of stored events (NIP-01), with the NIP-67 completeness hint: "more" if any
+        // filter was truncated, "finish" when the client has seen everything we hold.
+        await conn.SendAsync(["EOSE", subId, new[] { hasMore ? "more" : "finish" }]);
 
         conn.Subscriptions[subId] = new Subscription(subId, filters);
     }
@@ -344,6 +407,8 @@ public sealed class Relay
         }
 
         long total = 0;
+        string? hll = null;
+        int filterCount = root.GetArrayLength() - 2;
         for (int i = 2; i < root.GetArrayLength(); i++)
         {
             Filter? f = Filter.Parse(root[i]);
@@ -352,9 +417,26 @@ public sealed class Relay
                 await conn.SendAsync(["CLOSED", subId, "invalid: malformed filter"]);
                 return;
             }
-            total += await _store.CountAsync(f, _cfg.MaxLimit);
+
+            // A HyperLogLog is only meaningful for one eligible filter: the register layout
+            // is derived from that filter's first tag, so sketches over different filters
+            // cannot be combined into one answer.
+            int? offset = filterCount == 1 ? Hll.Offset(f) : null;
+            if (offset is not null)
+            {
+                List<string> pubkeys = await _store.PubkeysAsync(f);
+                total += pubkeys.Count;
+                hll = Hll.Compute(pubkeys, offset.Value);
+            }
+            else
+            {
+                total += await _store.CountAsync(f, _cfg.MaxLimit);
+            }
         }
-        await conn.SendAsync(["COUNT", subId, new Dictionary<string, long> { ["count"] = total }]);
+
+        var response = new Dictionary<string, object> { ["count"] = total };
+        if (hll is not null) response["hll"] = hll;
+        await conn.SendAsync(["COUNT", subId, response]);
     }
 
     // ---- CLOSE ----

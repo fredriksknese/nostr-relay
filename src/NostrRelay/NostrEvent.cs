@@ -15,11 +15,21 @@ public sealed class NostrEvent
     [JsonPropertyName("content")] public string Content { get; set; } = "";
     [JsonPropertyName("sig")] public string Sig { get; set; } = "";
 
-    // ---- Kind classification (NIP-01, NIP-16, NIP-33) ----
+    // ---- Kind classification (NIP-01) ----
 
     public bool IsEphemeral => Kind >= 20000 && Kind < 30000;
     public bool IsReplaceable => Kind == 0 || Kind == 3 || (Kind >= 10000 && Kind < 20000);
     public bool IsAddressable => Kind >= 30000 && Kind < 40000; // parameterized replaceable
+
+    /// <summary>NIP-62 request to vanish.</summary>
+    public bool IsVanishRequest => Kind == 62;
+
+    /// <summary>
+    /// Kinds carrying a private message addressed to the <c>p</c>-tagged pubkey: the legacy
+    /// NIP-04 direct message, and the NIP-17 seal and gift wrap. NIP-62 asks relays to drop
+    /// these along with the vanishing pubkey's own events.
+    /// </summary>
+    public bool IsDirectMessage => Kind is 4 or 13 or 1059;
 
     /// <summary>First value of the given tag, or null.</summary>
     public string? FirstTag(string name)

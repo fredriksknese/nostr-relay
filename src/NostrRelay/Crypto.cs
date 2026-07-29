@@ -1,5 +1,4 @@
-using System.Security.Cryptography;
-using NBitcoin.Secp256k1;
+using NostrRelay.Secp256k1;
 
 namespace NostrRelay;
 
@@ -33,11 +32,6 @@ public static class Crypto
         if (!TryFromHex(sigHex, 64, out byte[] sig)) return false;
         if (!TryFromHex(idHex, 32, out byte[] msg)) return false;
 
-        if (!ECXOnlyPubKey.TryCreate(pub, Context.Instance, out ECXOnlyPubKey? pubKey) || pubKey is null)
-            return false;
-        if (!SecpSchnorrSignature.TryCreate(sig, out SecpSchnorrSignature? signature) || signature is null)
-            return false;
-
-        return pubKey.SigVerifyBIP340(signature, msg);
+        return Schnorr.Verify(msg, pub, sig);
     }
 }

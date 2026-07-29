@@ -8,22 +8,32 @@ public static class Nip11
 
     // NIPs whose relay-side behaviour is implemented here. Client-only NIPs are
     // implicitly supported because their events are stored and served.
+    //
+    // Nothing deprecated or unrecommended is advertised: NIP-04 (superseded by NIP-17) and
+    // NIP-28 (superseded by NIP-29) are gone, as are NIP-12/16/20/33, which no longer exist
+    // as separate NIPs since they were folded into NIP-01. NIP-15 and NIP-22 were reassigned
+    // to unrelated specifications after the numbers this relay used to claim them for
+    // (end-of-stored-events and created_at limits) moved into NIP-01 and NIP-11.
     public static readonly int[] SupportedNips =
     [
-        1, 2, 4, 9, 11, 12, 13, 15, 16, 17, 20, 22, 23, 25, 28, 33, 40, 42, 45, 50, 59, 65, 70,
+        1, 2, 9, 11, 13, 17, 23, 25, 40, 42, 45, 50, 59, 62, 65, 67, 70, 86, 98,
     ];
 
-    public static object Build(Config cfg) => new
+    public static object Build(Config cfg, Management mgmt) => new
     {
-        name = cfg.Name,
-        description = cfg.Description,
+        name = mgmt.Name,
+        description = mgmt.Description,
         banner = string.IsNullOrEmpty(cfg.Banner) ? null : cfg.Banner,
-        icon = string.IsNullOrEmpty(cfg.Icon) ? null : cfg.Icon,
+        icon = string.IsNullOrEmpty(mgmt.Icon) ? null : mgmt.Icon,
         pubkey = string.IsNullOrEmpty(cfg.Pubkey) ? null : cfg.Pubkey,
         contact = string.IsNullOrEmpty(cfg.Contact) ? null : cfg.Contact,
         supported_nips = SupportedNips,
         software = SoftwareUrl,
         version = SoftwareVersion,
+        // Omitted entirely when retention is unlimited, which NIP-11 treats as the default.
+        retention = cfg.MaxEventAgeSeconds > 0
+            ? new object[] { new { time = cfg.MaxEventAgeSeconds } }
+            : null,
         limitation = new
         {
             max_message_length = cfg.MaxMessageBytes,
