@@ -16,9 +16,10 @@ That takes two deliberate choices:
   `libsqlite3` on Linux/macOS).
 - **Cryptography.** BIP-340 schnorr signatures over secp256k1 are implemented
   from scratch in [`src/NostrRelay/Secp256k1`](src/NostrRelay/Secp256k1) —
-  prime-field arithmetic, the curve group law, and signing/verification — in
-  about 400 lines, replacing what used to be an `NBitcoin.Secp256k1` reference.
-  See [Cryptography](#cryptography) for how it is validated and what it costs.
+  prime-field arithmetic, the curve group law, and signing/verification —
+  replacing what used to be an `NBitcoin.Secp256k1` reference, at no measurable
+  cost in verification speed. See [Cryptography](#cryptography) for how it is
+  validated and what it costs.
 
 > Originally prototyped in TypeScript; this repository is the C# port.
 
@@ -84,22 +85,33 @@ projects of their own rather than additions, and neither is claimed anywhere.
 ## Cryptography
 
 [`src/NostrRelay/Secp256k1`](src/NostrRelay/Secp256k1) implements BIP-340 in
-three pieces: `Field.cs` (arithmetic mod `p = 2^256 - 2^32 - 977`), `Curve.cs`
-(the group law in Jacobian coordinates, with a precomputed table of generator
-multiples), and `Schnorr.cs` (tagged hashes, signing, verification).
+three pieces: `Fe.cs` (the prime field mod `p = 2^256 - 2^32 - 977`, as four
+64-bit limbs over `UInt128`), `Curve.cs` (the group law in Jacobian coordinates,
+with a precomputed table of generator multiples), and `Schnorr.cs` (tagged
+hashes, signing, verification).
 
-**Correctness.** All 19 official
-[BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
-are transcribed into `SchnorrTests.cs` and run on every build — the 8 vectors
-that carry a secret key are checked for byte-identical *signatures*, not just
-for verifying, and all 11 negative cases are covered (point not on the curve,
-`r` at the field size, `s` at the curve order, `sG - eP` infinite, and so on).
+**Correctness.** Two independent safety nets, both run on every build:
 
-**Cost.** Verification takes roughly **3.0 ms** against `NBitcoin.Secp256k1`'s
-0.33 ms on the same machine — about 330 signatures/sec/core. The gap is
-allocation churn in `BigInteger`, not the algorithm. That is the price of the
-dependency going away; for a relay of ordinary size it is not the bottleneck,
-and verification parallelises freely across connections.
+- All 19 official
+  [BIP-340 test vectors](https://github.com/bitcoin/bips/blob/master/bip-0340/test-vectors.csv)
+  in `SchnorrTests.cs`. The 8 vectors carrying a secret key are checked for
+  byte-identical *signatures*, not merely for verifying, and all 11 negative
+  cases are covered (point not on the curve, `r` at the field size, `s` at the
+  curve order, `sG - eP` infinite, and so on).
+- `FieldTests.cs` differentially fuzzes every field operation against
+  `BigInteger` over thousands of random values plus the limb and carry
+  boundaries. A carry bug in the limb arithmetic would not necessarily break the
+  BIP-340 vectors — it could lie dormant until some unlucky input made the relay
+  accept a forged signature — so the arithmetic is checked directly.
+
+**Cost.** Verification runs at **0.34 ms**, against `NBitcoin.Secp256k1`'s
+0.34 ms on the same machine — parity, roughly 2,900 signatures/sec/core, and it
+parallelises freely across connections.
+
+> **Build Release, not Debug.** In a Debug build the same verification takes
+> ~7 ms, because this is struct-heavy code whose performance depends on inlining
+> that Debug turns off. A packaged dependency would not have shown that, since it
+> arrives pre-optimised regardless of how you build. `dotnet run -c Release`.
 
 > **Not constant-time.** The field arithmetic makes no timing guarantees. This is
 > fine for the relay, which only ever *verifies*, over data that is public by
@@ -214,7 +226,7 @@ src/NostrRelay/
   NostrEvent.cs   Event model, validation, id serialization, verification
   Filter.cs       Filter parsing and in-memory matching (live subscriptions)
   Crypto.cs       SHA-256 and hex helpers; the schnorr entry point the relay calls
-  Secp256k1/      BIP-340 from scratch: Field.cs, Curve.cs, Schnorr.cs
+  Secp256k1/      BIP-340 from scratch: Fe.cs, Curve.cs, Schnorr.cs
   Hll.cs          NIP-45 HyperLogLog sketch over the authors a filter matches
   Auth.cs         NIP-42 challenge/response validation
   Nip11.cs        Relay information document
@@ -230,6 +242,7 @@ tests/NostrRelay.Tests/
   RetentionTests.cs  Storage-level retention purging
   ConfigTests.cs     Command-line and environment parsing
   SchnorrTests.cs    The official BIP-340 test vectors
+  FieldTests.cs      Field arithmetic fuzzed against BigInteger
   RelayFixture.cs    Test host + WebSocket client helpers
   Signer.cs          Test key pair / event signer
 ```

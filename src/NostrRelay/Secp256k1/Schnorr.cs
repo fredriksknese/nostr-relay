@@ -24,12 +24,14 @@ public static class Schnorr
     {
         if (publicKey.Length != 32 || signature.Length != 64) return false;
 
-        if (Curve.LiftX(Field.FromBytes(publicKey)) is not Point p) return false;
+        // TryFromBytes rejects anything at or above the field size, covering both the
+        // out-of-range public key and the out-of-range r.
+        if (!Fe.TryFromBytes(publicKey, out Fe px)) return false;
+        if (Curve.LiftX(px) is not Point p) return false;
 
-        BigInteger r = Field.FromBytes(signature[..32]);
-        if (r >= Field.P) return false;
+        if (!Fe.TryFromBytes(signature[..32], out Fe r)) return false;
 
-        BigInteger s = Field.FromBytes(signature[32..]);
+        BigInteger s = ToScalar(signature[32..]);
         if (s >= Curve.N) return false;
 
         BigInteger e = Challenge(signature[..32], publicKey, message);
@@ -40,7 +42,7 @@ public static class Schnorr
             Curve.Multiply(p, Curve.N - e));
 
         // Infinity has no x coordinate and no parity, so it fails rather than defaulting to zero.
-        if (!Curve.TryToAffine(computed, out BigInteger rx, out BigInteger ry)) return false;
+        if (!Curve.TryToAffine(computed, out Fe rx, out Fe ry)) return false;
         return ry.IsEven && rx == r;
     }
 
@@ -58,38 +60,38 @@ public static class Schnorr
     {
         if (secretKey.Length != 32 || auxRandom.Length != 32 || signature.Length != 64) return false;
 
-        BigInteger d0 = Field.FromBytes(secretKey);
+        BigInteger d0 = ToScalar(secretKey);
         if (d0.IsZero || d0 >= Curve.N) return false;
 
-        if (!Curve.TryToAffine(Curve.MultiplyGenerator(d0), out BigInteger px, out BigInteger py))
+        if (!Curve.TryToAffine(Curve.MultiplyGenerator(d0), out Fe px, out Fe py))
             return false;
 
         // The x-only public key commits to even y, so a key whose y is odd signs with -d.
         BigInteger d = py.IsEven ? d0 : Curve.N - d0;
 
         Span<byte> publicKey = stackalloc byte[32];
-        Field.ToBytes32(px, publicKey);
+        px.ToBytes32(publicKey);
         Span<byte> secret = stackalloc byte[32];
-        Field.ToBytes32(d, secret);
+        Curve.WriteScalar(d, secret);
 
         // Mask the key with the auxiliary randomness before deriving the nonce, so a bad RNG
         // degrades to deterministic signing rather than leaking the key.
         byte[] masked = TaggedHash(AuxTag, auxRandom);
         for (int i = 0; i < 32; i++) masked[i] ^= secret[i];
 
-        BigInteger k0 = Field.FromBytes(TaggedHash(NonceTag, masked, publicKey, message)) % Curve.N;
+        BigInteger k0 = ToScalar(TaggedHash(NonceTag, masked, publicKey, message)) % Curve.N;
         if (k0.IsZero) return false;
 
-        if (!Curve.TryToAffine(Curve.MultiplyGenerator(k0), out BigInteger rx, out BigInteger ry))
+        if (!Curve.TryToAffine(Curve.MultiplyGenerator(k0), out Fe rx, out Fe ry))
             return false;
         BigInteger k = ry.IsEven ? k0 : Curve.N - k0;
 
         Span<byte> rBytes = stackalloc byte[32];
-        Field.ToBytes32(rx, rBytes);
+        rx.ToBytes32(rBytes);
 
         BigInteger e = Challenge(rBytes, publicKey, message);
         rBytes.CopyTo(signature);
-        Field.ToBytes32((k + (e * d)) % Curve.N, signature[32..]);
+        Curve.WriteScalar((k + (e * d)) % Curve.N, signature[32..]);
         return true;
     }
 
@@ -98,17 +100,21 @@ public static class Schnorr
     {
         if (secretKey.Length != 32 || publicKey.Length != 32) return false;
 
-        BigInteger d = Field.FromBytes(secretKey);
+        BigInteger d = ToScalar(secretKey);
         if (d.IsZero || d >= Curve.N) return false;
 
-        if (!Curve.TryToAffine(Curve.MultiplyGenerator(d), out BigInteger x, out _)) return false;
-        Field.ToBytes32(x, publicKey);
+        if (!Curve.TryToAffine(Curve.MultiplyGenerator(d), out Fe x, out _)) return false;
+        x.ToBytes32(publicKey);
         return true;
     }
 
     private static BigInteger Challenge(
         ReadOnlySpan<byte> r, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message) =>
-        Field.FromBytes(TaggedHash(ChallengeTag, r, publicKey, message)) % Curve.N;
+        ToScalar(TaggedHash(ChallengeTag, r, publicKey, message)) % Curve.N;
+
+    /// <summary>Read a big-endian value as a scalar, which unlike a field element is not range-checked.</summary>
+    private static BigInteger ToScalar(ReadOnlySpan<byte> bigEndian) =>
+        new(bigEndian, isUnsigned: true, isBigEndian: true);
 
     // ---- BIP-340 tagged hashing ----
 

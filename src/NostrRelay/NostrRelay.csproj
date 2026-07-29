@@ -10,4 +10,10 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
+  <!-- No PackageReference here on purpose: see the dependency note in README.md. -->
+  <ItemGroup>
+    <!-- So the field arithmetic can be differentially tested without widening its visibility. -->
+    <InternalsVisibleTo Include="NostrRelay.Tests" />
+  </ItemGroup>
+
 </Project>

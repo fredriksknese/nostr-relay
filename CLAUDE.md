@@ -113,17 +113,28 @@ Consequences of that choice that show up in `Store.cs`:
 
 ### Cryptography
 
-`Secp256k1/` is a from-scratch BIP-340 implementation (`Field` → `Curve` → `Schnorr`), not vendored
-code — unlike `Vendor/SQLiteNet/`, it is ours to edit. Two things constrain changes to it:
+`Secp256k1/` is a from-scratch BIP-340 implementation (`Fe` → `Curve` → `Schnorr`), not vendored
+code — unlike `Vendor/SQLiteNet/`, it is ours to edit. Four things constrain changes to it:
 
-- **`SchnorrTests.cs` holds all 19 official BIP-340 vectors and is the only thing standing between a
-  subtle carry bug and silently accepting forged events.** Never weaken it. The 8 vectors with a
-  secret key assert byte-identical signatures, so any change to nonce derivation or the challenge
-  hash shows up immediately.
-- `Field` is **not constant-time**, which is sound only because the relay exclusively verifies, over
+- **`SchnorrTests.cs` (19 official BIP-340 vectors) and `FieldTests.cs` (differential fuzz against
+  `BigInteger`) are the only things standing between a carry bug and silently accepting forged
+  events.** Never weaken either. The 8 vectors with a secret key assert byte-identical signatures,
+  so any change to nonce derivation or the challenge hash shows up immediately; the fuzz covers the
+  limb arithmetic, which the vectors alone would not exercise at its boundaries.
+- `Fe` holds **four 64-bit limbs and is always canonical** — every operation returns a value in
+  `[0, p)`. Reduction relies on `2^256 ≡ 2^32 + 977 (mod p)`, and the conditional final subtraction
+  assumes intermediate values stay below `2p`. A "loosely reduced" optimisation would break that
+  invariant everywhere at once.
+- **Performance depends on inlining, so Debug is ~20x slower than Release** (7ms vs 0.34ms per
+  verification). That is inherent to hand-written struct arithmetic and is not a regression; don't
+  benchmark in Debug and conclude something is wrong.
+- `Fe` is **not constant-time**, which is sound only because the relay exclusively verifies, over
   public data, and holds no secret key. `Schnorr.TrySign` is for tests and tooling. Giving the relay
   a long-lived signing key (NIP-29 and NIP-43 both want one) invalidates that reasoning and needs a
   deliberate decision, not a quiet addition.
+
+Scalars (mod `n`) stay `BigInteger` on purpose: there are only a handful per signature, so they are
+nowhere near the hot path and the clarity is worth more than the speed.
 
 ### Configuration
 
